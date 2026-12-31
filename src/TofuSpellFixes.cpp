@@ -122,7 +122,7 @@ public:
                 first.TriggerSpell = 0;
                 spell->ProcFlags = 0;
                 break;
-            // Black Arrow: +6% to all damage of the hunter, not only to shots. White hits: TofuSpellDamage.
+            // Black Arrow: +6% to every hunter spell, not only to shots. White hits and other spells: TofuSpellDamage.
             case 3674:
             case 63668:
             case 63669:
@@ -220,25 +220,39 @@ public:
 class TofuSpellDamage : public UnitScript
 {
 public:
+    // The damage after a change by pct percent, which may be negative.
+    static uint32 Changed(uint32 damage, int32 pct)
+    {
+        return uint32(std::max<int64>(0, int64(damage) + int64(damage) * pct / 100));
+    }
+
     TofuSpellDamage() : UnitScript("TofuSpellDamage", true, { UNITHOOK_MODIFY_MELEE_DAMAGE, UNITHOOK_MODIFY_SPELL_DAMAGE_TAKEN, UNITHOOK_MODIFY_PERIODIC_DAMAGE_AURAS_TICK }) { }
 
-    // Black Arrow: the hunter's white melee hits. Every spell and shot, Auto Shot included, goes through the aura's mask.
-    void ModifyMeleeDamage(Unit* target, Unit* attacker, uint32& damage) override
+    // Black Arrow: the bonus for what the aura itself does not reach. Its mask only takes hunter spells, Auto Shot included.
+    static int32 BlackArrowBonus(Unit const* target, Unit const* attacker)
     {
         if (!target || !attacker || !attacker->IsPlayer() || !attacker->IsClass(CLASS_HUNTER))
-            return;
+            return 0;
 
         for (AuraEffect const* effect : target->GetAuraEffectsByType(SPELL_AURA_MOD_DAMAGE_FROM_CASTER))
             if (effect->GetCasterGUID() == attacker->GetGUID() && effect->GetSpellInfo()->SpellFamilyName == SPELLFAMILY_HUNTER && effect->GetSpellInfo()->SpellFamilyFlags[1] & HUNTER_FLAG_BLACK_ARROW)
-            {
-                AddPct(damage, effect->GetAmount());
-                break;
-            }
+                return effect->GetAmount();
+
+        return 0;
     }
 
-    // Fire and Brimstone: Incinerate and Chaos Bolt on a target with the warlock's own Immolate.
+    // Black Arrow: the hunter's white melee hits.
+    void ModifyMeleeDamage(Unit* target, Unit* attacker, uint32& damage) override
+    {
+        damage = Changed(damage, BlackArrowBonus(target, attacker));
+    }
+
+    // Black Arrow: item effects and other spells outside the hunter family. Fire and Brimstone: Incinerate and Chaos Bolt on a target with the warlock's own Immolate.
     void ModifySpellDamageTaken(Unit* target, Unit* attacker, int32& damage, SpellInfo const* spellInfo) override
     {
+        if (spellInfo && spellInfo->SpellFamilyName != SPELLFAMILY_HUNTER && damage > 0)
+            damage = int32(Changed(uint32(damage), BlackArrowBonus(target, attacker)));
+
         if (!target || !attacker || !spellInfo || spellInfo->SpellFamilyName != SPELLFAMILY_WARLOCK || !(spellInfo->SpellFamilyFlags[1] & WARLOCK_FLAG_INCINERATE_CHAOS))
             return;
 
@@ -267,7 +281,7 @@ public:
                 bonus += step;
         }
 
-        AddPct(damage, std::min(bonus, talent->GetAmount()));
+        damage = Changed(damage, std::min(bonus, talent->GetAmount()));
     }
 
     // Improved Health Funnel: the health cost per second. The first cost is a spell cost, which the talent already lowers.
@@ -281,7 +295,7 @@ public:
             return damage;
 
         if (AuraEffect const* talent = attacker->GetAuraEffectOfRankedSpell(SPELL_IMPROVED_HEALTH_FUNNEL_R1, EFFECT_1))
-            AddPct(damage, talent->GetAmount());
+            damage = Changed(damage, talent->GetAmount());
 
         return damage;
     }
@@ -565,17 +579,19 @@ class spell_tofu_thrill_of_the_hunt : public AuraScript
         }
         else if (shot->SpellFamilyFlags[0] & HUNTER_FLAG_VOLLEY)
         {
-            // The waves are free; the channel has the cost, and its duration without haste.
-            Spell const* channel = caster->GetCurrentSpell(CURRENT_CHANNELED_SPELL);
+            // The waves are free; the channel has the cost.
+            Spell* channel = caster->GetCurrentSpell(CURRENT_CHANNELED_SPELL);
             if (!channel || !(channel->GetSpellInfo()->SpellFamilyFlags[0] & HUNTER_FLAG_VOLLEY))
                 return;
 
-            if (channel != _volley)
-                _lastVolley = 0;
-            if (!FirstOfCast(_lastVolley, channel->GetSpellInfo()->GetDuration()))
+            // A channel's timer only runs down, so more time left than at the last refund means a new cast.
+            int64 const now = GameTime::GetGameTimeMS().count();
+            int32 const left = channel->GetCastTimeRemaining();
+            if (now - _lastVolley < channel->GetSpellInfo()->GetDuration() && left <= _volleyLeft)
                 return;
 
-            _volley = channel;
+            _lastVolley = now;
+            _volleyLeft = left;
             shot = channel->GetSpellInfo();
         }
         else if (shot->SpellFamilyFlags[0] & HUNTER_FLAG_MULTI_SHOT && !FirstOfCast(_lastMultiShot, IN_MILLISECONDS))
@@ -605,7 +621,7 @@ class spell_tofu_thrill_of_the_hunt : public AuraScript
 private:
     int64 _lastMultiShot = 0;
     int64 _lastVolley = 0;
-    void const* _volley = nullptr; // compared, never used
+    int32 _volleyLeft = 0;
 };
 
 // 34902 - Hunter Pet Scaling 01, beside spell_hun_generic_scaling: with Hunter vs. Wild the pet's attack power rises by the full 10, 20, or 30% of the hunter's Stamina. The core gives it the pet's share of ranged attack power twice.
@@ -647,7 +663,8 @@ class spell_tofu_envenom : public SpellScript
         return GetCaster()->IsPlayer();
     }
 
-    void BeforeEnvenom()
+    // Not BeforeCast: a cast can still fail after it, and AfterCast would not run.
+    void OnEnvenom()
     {
         Unit* caster = GetCaster();
         int32 chance = 0;
@@ -667,7 +684,7 @@ class spell_tofu_envenom : public SpellScript
 
     void Register() override
     {
-        BeforeCast += SpellCastFn(spell_tofu_envenom::BeforeEnvenom);
+        OnCast += SpellCastFn(spell_tofu_envenom::OnEnvenom);
         AfterCast += SpellCastFn(spell_tofu_envenom::AfterEnvenom);
     }
 };
@@ -700,7 +717,8 @@ class spell_tofu_flash_heal : public SpellScript
 {
     PrepareSpellScript(spell_tofu_flash_heal);
 
-    void BeforeHeal()
+    // Not BeforeCast: a cast can still fail after it, and AfterCast would not run.
+    void OnHeal()
     {
         Unit* caster = GetCaster();
         Unit* target = GetExplTargetUnit();
@@ -721,7 +739,7 @@ class spell_tofu_flash_heal : public SpellScript
 
     void Register() override
     {
-        BeforeCast += SpellCastFn(spell_tofu_flash_heal::BeforeHeal);
+        OnCast += SpellCastFn(spell_tofu_flash_heal::OnHeal);
         AfterCast += SpellCastFn(spell_tofu_flash_heal::AfterHeal);
     }
 };
@@ -905,7 +923,17 @@ class spell_tofu_lightning_overload : public AuraScript
     bool CheckProc(ProcEventInfo& eventInfo)
     {
         SpellInfo const* spellInfo = eventInfo.GetSpellInfo();
-        return spellInfo && GetTarget()->IsPlayer() && eventInfo.GetActionTarget() && spellInfo->SpellFamilyFlags[0] & 0x3;
+        if (!spellInfo || !GetTarget()->IsPlayer() || !eventInfo.GetActionTarget() || !(spellInfo->SpellFamilyFlags[0] & 0x3))
+            return false;
+
+        // Chain Lightning procs on each target it hits; one chance per cast, on the target it was cast at.
+        if (spellInfo->SpellFamilyFlags[0] & 0x2)
+        {
+            Spell const* spell = eventInfo.GetProcSpell();
+            return spell && spell->m_targets.GetUnitTarget() == eventInfo.GetActionTarget();
+        }
+
+        return true;
     }
 
     void HandleProc(AuraEffect const* aurEff, ProcEventInfo& eventInfo)
